@@ -12,7 +12,7 @@ import {
   TaskArtifactUpdateEvent,
   TaskStatusUpdateEvent,
 } from '@a2a-js/sdk';
-import {Client} from '@a2a-js/sdk/client';
+import {Client, type Transport} from '@a2a-js/sdk/client';
 import {
   DefaultRequestHandler,
   type ExecutionEventBus,
@@ -25,13 +25,17 @@ import {
 } from '@a2a-js/sdk/server';
 import {
   A2A_METADATA_KEY,
+  type A2ARequestMetaProvider,
   BaseAgent,
   BaseSessionService,
   Context,
+  createEvent,
   createEventActions,
+  createSession,
   Event,
   InvocationContext,
   ReadonlyContext,
+  RemoteA2AAgent,
   RunConfig,
   Runner,
   Session,
@@ -1141,6 +1145,461 @@ describe('A2A Request Metadata Propagation', () => {
         expect.objectContaining({
           metadata: explicitMetadata,
         }),
+      );
+    });
+
+    describe('a2aRequestMetaProvider', () => {
+      afterEach(() => {
+        vi.restoreAllMocks();
+      });
+
+      function buildTestCard(streaming: boolean): AgentCard {
+        return {
+          name: 'remoteMetaPeer',
+          description: 'Handles metadata forwarding requests.',
+          protocolVersion: '0.3.0',
+          version: '1.0.0',
+          url: 'http://127.0.0.1:1/',
+          preferredTransport: 'JSONRPC',
+          capabilities: {streaming},
+          skills: [],
+          defaultInputModes: ['text/plain'],
+          defaultOutputModes: ['text/plain'],
+        };
+      }
+
+      function createStubClient(streaming: boolean) {
+        const card = buildTestCard(streaming);
+        const reply: Message = {
+          kind: 'message',
+          messageId: 'reply-meta-1',
+          role: MessageRole.AGENT,
+          parts: [{kind: 'text', text: 'acknowledged'}],
+        };
+        const unsupported = (): never => {
+          throw new Error('Unexpected transport call');
+        };
+        const transport: Transport = {
+          getExtendedAgentCard: unsupported,
+          sendMessage: async () => reply,
+          sendMessageStream: async function* () {
+            yield reply;
+          },
+          setTaskPushNotificationConfig: unsupported,
+          getTaskPushNotificationConfig: unsupported,
+          listTaskPushNotificationConfig: unsupported,
+          deleteTaskPushNotificationConfig: unsupported,
+          getTask: unsupported,
+          cancelTask: unsupported,
+          resubscribeTask: unsupported,
+        };
+        const client = new Client(transport, card);
+        return {
+          card,
+          client,
+          sendMessageSpy: vi.spyOn(client, 'sendMessage'),
+          sendMessageStreamSpy: vi.spyOn(client, 'sendMessageStream'),
+        };
+      }
+
+      function buildMetaContext(
+        agent: RemoteA2AAgent,
+        options: {
+          a2aMetadata?: Record<string, unknown>;
+          events?: Event[];
+        } = {},
+      ): InvocationContext {
+        return new InvocationContext({
+          invocationId: 'inv-meta-1',
+          session: createSession({
+            id: 'sess-meta-1',
+            appName: 'meta-app',
+            userId: 'user-meta-1',
+            events: options.events ?? [
+              createEvent({
+                invocationId: 'inv-meta-1',
+                author: 'user',
+                content: {role: 'user', parts: [{text: 'hello remote'}]},
+              }),
+            ],
+          }),
+          pluginManager: new PluginManager([]),
+          a2aMetadata: options.a2aMetadata,
+          agent,
+        });
+      }
+
+      async function runRemoteAgent(
+        agent: RemoteA2AAgent,
+        context: InvocationContext,
+      ): Promise<Event[]> {
+        const events: Event[] = [];
+        for await (const event of agent.runAsync(context)) {
+          events.push(event);
+        }
+        return events;
+      }
+
+      it.each([
+        {
+          label: 'streaming transport with a synchronous provider',
+          streaming: true,
+          asyncProvider: false,
+        },
+        {
+          label: 'non-streaming transport with an async provider',
+          streaming: false,
+          asyncProvider: true,
+        },
+      ])(
+        'invokes a2aRequestMetaProvider once with context and message for $label',
+        async ({streaming, asyncProvider}) => {
+          const {card, client, sendMessageSpy, sendMessageStreamSpy} =
+            createStubClient(streaming);
+          let receivedMessage: Message | undefined;
+          let receivedInvocationId: string | undefined;
+          let receivedSessionId: string | undefined;
+          const expectedMetadata = {
+            customMeta: 'value',
+            asyncMode: asyncProvider,
+          };
+
+          const provider = vi.fn<A2ARequestMetaProvider>((ctx, message) => {
+            receivedInvocationId = ctx.invocationId;
+            receivedSessionId = ctx.session.id;
+            receivedMessage = message;
+            return asyncProvider
+              ? Promise.resolve(expectedMetadata)
+              : expectedMetadata;
+          });
+
+          const agent = new RemoteA2AAgent({
+            name: 'remoteMetaAgent',
+            agentCard: card,
+            client,
+            a2aRequestMetaProvider: provider,
+          });
+
+          const events = await runRemoteAgent(agent, buildMetaContext(agent));
+
+          expect(provider).toHaveBeenCalledTimes(1);
+          expect(receivedInvocationId).toBe('inv-meta-1');
+          expect(receivedSessionId).toBe('sess-meta-1');
+          expect(receivedMessage).toEqual(
+            expect.objectContaining({
+              kind: 'message',
+              role: MessageRole.USER,
+              parts: [{kind: 'text', text: 'hello remote'}],
+            }),
+          );
+          const activeSpy = streaming ? sendMessageStreamSpy : sendMessageSpy;
+          const inactiveSpy = streaming ? sendMessageSpy : sendMessageStreamSpy;
+          expect(inactiveSpy).not.toHaveBeenCalled();
+          expect(activeSpy).toHaveBeenCalledTimes(1);
+          expect(activeSpy).toHaveBeenCalledWith(
+            expect.objectContaining({metadata: expectedMetadata}),
+          );
+          expect(events).toHaveLength(1);
+          expect(events[0].customMetadata?.['a2a:request']).toEqual(
+            expect.objectContaining({
+              metadata: expectedMetadata,
+              message: expect.objectContaining({
+                messageId: receivedMessage?.messageId,
+              }),
+            }),
+          );
+        },
+      );
+
+      it('invokes a2aRequestMetaProvider when resuming a user functionResponse', async () => {
+        const {card, client, sendMessageSpy} = createStubClient(false);
+        let receivedMessage: Message | undefined;
+        const expectedMetadata = {resumedTool: 'askApproval'};
+
+        const provider = vi.fn<A2ARequestMetaProvider>((_ctx, message) => {
+          receivedMessage = message;
+          return expectedMetadata;
+        });
+
+        const agent = new RemoteA2AAgent({
+          name: 'remoteMetaAgent',
+          agentCard: card,
+          client,
+          a2aRequestMetaProvider: provider,
+        });
+
+        const peerCall = createEvent({
+          invocationId: 'inv-meta-0',
+          author: 'remoteMetaAgent',
+          content: {
+            role: 'model',
+            parts: [
+              {functionCall: {id: 'call-1', name: 'askApproval', args: {}}},
+            ],
+          },
+          customMetadata: {
+            'a2a:task_id': 'task-resume-1',
+            'a2a:context_id': 'ctx-resume-1',
+          },
+        });
+        const userResponse = createEvent({
+          invocationId: 'inv-meta-1',
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: 'call-1',
+                  name: 'askApproval',
+                  response: {approved: true},
+                },
+              },
+            ],
+          },
+        });
+
+        const events = await runRemoteAgent(
+          agent,
+          buildMetaContext(agent, {events: [peerCall, userResponse]}),
+        );
+
+        expect(provider).toHaveBeenCalledTimes(1);
+        expect(receivedMessage).toEqual(
+          expect.objectContaining({
+            taskId: 'task-resume-1',
+            contextId: 'ctx-resume-1',
+            parts: [
+              expect.objectContaining({
+                kind: 'data',
+                data: expect.objectContaining({
+                  id: 'call-1',
+                  name: 'askApproval',
+                }),
+              }),
+            ],
+          }),
+        );
+        expect(sendMessageSpy).toHaveBeenCalledTimes(1);
+        expect(sendMessageSpy).toHaveBeenCalledWith(
+          expect.objectContaining({metadata: expectedMetadata}),
+        );
+        expect(events).toHaveLength(1);
+        expect(events[0].customMetadata?.['a2a:request']).toEqual(
+          expect.objectContaining({metadata: expectedMetadata}),
+        );
+      });
+
+      it.each<{
+        label: string;
+        providerResult: Record<string, unknown> | undefined;
+        configMetadata?: Record<string, unknown>;
+        contextMetadata?: Record<string, unknown>;
+        expectedMetadata: Record<string, unknown> | undefined;
+      }>([
+        {
+          label:
+            'prefers a2aRequestMetaProvider over config metadata and context.a2aMetadata',
+          providerResult: {source: 'provider'},
+          configMetadata: {source: 'config'},
+          contextMetadata: {source: 'context'},
+          expectedMetadata: {source: 'provider'},
+        },
+        {
+          label:
+            'preserves an empty object from a2aRequestMetaProvider without falling back',
+          providerResult: {},
+          configMetadata: {source: 'config'},
+          contextMetadata: {source: 'context'},
+          expectedMetadata: {},
+        },
+        {
+          label:
+            'falls back to config metadata when a2aRequestMetaProvider returns undefined',
+          providerResult: undefined,
+          configMetadata: {source: 'config'},
+          contextMetadata: {source: 'context'},
+          expectedMetadata: {source: 'config'},
+        },
+        {
+          label:
+            'falls back to context.a2aMetadata when a2aRequestMetaProvider returns undefined and config metadata is omitted',
+          providerResult: undefined,
+          configMetadata: undefined,
+          contextMetadata: {source: 'context'},
+          expectedMetadata: {source: 'context'},
+        },
+        {
+          label:
+            'omits params.metadata when a2aRequestMetaProvider returns undefined and no fallback metadata exists',
+          providerResult: undefined,
+          configMetadata: undefined,
+          contextMetadata: undefined,
+          expectedMetadata: undefined,
+        },
+      ])(
+        '$label',
+        async ({
+          providerResult,
+          configMetadata,
+          contextMetadata,
+          expectedMetadata,
+        }) => {
+          const {card, client, sendMessageStreamSpy} = createStubClient(true);
+          const agent = new RemoteA2AAgent({
+            name: 'remoteMetaAgent',
+            agentCard: card,
+            client,
+            metadata: configMetadata,
+            a2aRequestMetaProvider: () => providerResult,
+          });
+
+          const events = await runRemoteAgent(
+            agent,
+            buildMetaContext(agent, {a2aMetadata: contextMetadata}),
+          );
+
+          expect(sendMessageStreamSpy).toHaveBeenCalledTimes(1);
+          expect(events).toHaveLength(1);
+          const sentParams = sendMessageStreamSpy.mock.calls[0]?.[0];
+          const recordedRequest = events[0].customMetadata?.['a2a:request'];
+          if (expectedMetadata === undefined) {
+            expect(sentParams).toBeDefined();
+            expect(sentParams ? 'metadata' in sentParams : true).toBe(false);
+            expect(recordedRequest).not.toHaveProperty('metadata');
+          } else {
+            expect(sentParams?.metadata).toEqual(expectedMetadata);
+            expect(recordedRequest).toEqual(
+              expect.objectContaining({metadata: expectedMetadata}),
+            );
+          }
+        },
+      );
+
+      it('runs a2aRequestMetaProvider before beforeRequestCallbacks and request debug logging', async () => {
+        const {card, client, sendMessageSpy} = createStubClient(false);
+        const callOrder: string[] = [];
+        const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+
+        const agent = new RemoteA2AAgent({
+          name: 'remoteMetaAgent',
+          agentCard: card,
+          client,
+          a2aRequestMetaProvider: () => {
+            callOrder.push('provider');
+            return {providerKey: 'fromProvider', sharedKey: 'providerValue'};
+          },
+          beforeRequestCallbacks: [
+            (_ctx, params) => {
+              callOrder.push('beforeCallback');
+              expect(params.metadata).toEqual({
+                providerKey: 'fromProvider',
+                sharedKey: 'providerValue',
+              });
+              params.metadata = {
+                ...params.metadata,
+                sharedKey: 'callbackValue',
+                callbackKey: 'fromCallback',
+              };
+            },
+          ],
+        });
+
+        const events = await runRemoteAgent(agent, buildMetaContext(agent));
+
+        expect(callOrder).toEqual(['provider', 'beforeCallback']);
+        const expectedMetadata = {
+          providerKey: 'fromProvider',
+          sharedKey: 'callbackValue',
+          callbackKey: 'fromCallback',
+        };
+        expect(sendMessageSpy).toHaveBeenCalledWith(
+          expect.objectContaining({metadata: expectedMetadata}),
+        );
+        expect(events[0].customMetadata?.['a2a:request']).toEqual(
+          expect.objectContaining({metadata: expectedMetadata}),
+        );
+        const debugMessages = debugSpy.mock.calls
+          .map(([msg]) => msg)
+          .filter((msg): msg is string => typeof msg === 'string');
+        expect(debugMessages[0]).toContain('"sharedKey": "callbackValue"');
+        expect(debugMessages[0]).toContain('"callbackKey": "fromCallback"');
+      });
+
+      it('does not call a2aRequestMetaProvider when no outgoing parts remain', async () => {
+        vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        const {card, client, sendMessageStreamSpy} = createStubClient(true);
+        const provider = vi.fn<A2ARequestMetaProvider>(() => ({
+          shouldNotRun: true,
+        }));
+
+        const agent = new RemoteA2AAgent({
+          name: 'remoteMetaAgent',
+          agentCard: card,
+          client,
+          genAIPartConverter: () => undefined,
+          a2aRequestMetaProvider: provider,
+        });
+
+        const events = await runRemoteAgent(agent, buildMetaContext(agent));
+
+        expect(provider).not.toHaveBeenCalled();
+        expect(sendMessageStreamSpy).not.toHaveBeenCalled();
+        expect(events).toHaveLength(1);
+        expect(events[0].turnComplete).toBe(true);
+        expect(events[0].content).toBeUndefined();
+      });
+
+      it.each([
+        {
+          label: 'throws synchronously',
+          provider: (): Record<string, unknown> | undefined => {
+            throw new Error('sync metadata failure');
+          },
+          expectedReason: 'sync metadata failure',
+        },
+        {
+          label: 'rejects asynchronously',
+          provider: async (): Promise<Record<string, unknown> | undefined> => {
+            throw new Error('async metadata failure');
+          },
+          expectedReason: 'async metadata failure',
+        },
+      ])(
+        'yields a turnComplete error event with a2a:error and a2a:request when a2aRequestMetaProvider $label',
+        async ({provider, expectedReason}) => {
+          vi.spyOn(logger, 'error').mockImplementation(() => {});
+          const {card, client, sendMessageStreamSpy} = createStubClient(true);
+          const agent = new RemoteA2AAgent({
+            name: 'remoteMetaAgent',
+            agentCard: card,
+            client,
+            a2aRequestMetaProvider: provider,
+          });
+
+          const events = await runRemoteAgent(agent, buildMetaContext(agent));
+
+          expect(sendMessageStreamSpy).not.toHaveBeenCalled();
+          expect(events).toHaveLength(1);
+          expect(events[0].turnComplete).toBe(true);
+          expect(events[0].errorMessage).toBe(
+            `A2A request failed: ${expectedReason}`,
+          );
+          expect(events[0].customMetadata?.['a2a:error']).toBe(
+            `A2A request failed: ${expectedReason}`,
+          );
+          expect(events[0].customMetadata?.['a2a:request']).toEqual(
+            expect.objectContaining({
+              message: expect.objectContaining({
+                kind: 'message',
+                role: MessageRole.USER,
+              }),
+            }),
+          );
+          expect(events[0].customMetadata?.['a2a:request']).not.toHaveProperty(
+            'metadata',
+          );
+        },
       );
     });
   });
